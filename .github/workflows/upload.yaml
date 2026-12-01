@@ -15,23 +15,25 @@ concurrency:
 
 jobs:
   build-and-upload:
-    uses: canonical/sdkcraft-actions/.github/workflows/upload.yml@main
-    with:
-      runs-on: '["ubuntu-latest"]'
-      platforms: '["ubuntu@22.04:amd64", "ubuntu@24.04:amd64", "ubuntu@26.04:amd64", "ubuntu@22.04:arm64", "ubuntu@24.04:arm64", "ubuntu@26.04:arm64", "ubuntu@22.04:riscv64", "ubuntu@24.04:riscv64", "ubuntu@26.04:riscv64"]'
-      platform-flag: "--platform"
-      track: latest
-      risk: candidate
-    secrets:
-      SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
-
-  call-for-testing:
-    needs: build-and-upload
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
+    strategy:
+      matrix:
+        platform:
+          - ubuntu@22.04:amd64
+          - ubuntu@24.04:amd64
+          - ubuntu@26.04:amd64
+          - ubuntu@22.04:arm64
+          - ubuntu@24.04:arm64
+          - ubuntu@26.04:arm64
+          - ubuntu@22.04:riscv64
+          - ubuntu@24.04:riscv64
+          - ubuntu@26.04:riscv64
     steps:
+      - name: Install LXD
+        uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee # v1
+        with:
+          channel: 6/stable
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
@@ -44,7 +46,63 @@ jobs:
           timeout_minutes: 10
           command: sudo snap install sdkcraft --edge --classic
 
-      - name: Create call for testing issue
+      - name: Pack SDK for ${{ matrix.platform }}
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 60
+          timeout_minutes: 120
+          command: sdkcraft --verbose pack --platform "$MATRIX_PLATFORM"
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ strategy.job-index }}
+          path: "*.sdk"
+          if-no-files-found: error
+
+      - name: Upload SDK for ${{ matrix.platform }}
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        env:
+          SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 3600
+          timeout_minutes: 10
+          command: |
+            for sdk in *.sdk; do
+              sdkcraft --verbose upload "$sdk" --release latest/candidate
+            done
+
+  call-for-testing:
+    needs: build-and-upload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-*
+          merge-multiple: true
+          path: dist
+
+      - name: Install sdkcraft
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 60
+          timeout_minutes: 10
+          command: sudo snap install sdkcraft --edge --classic
+
+      - name: Create GitHub prerelease and call for testing issue
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
@@ -53,6 +111,21 @@ jobs:
         run: |
           SDK_NAME=$(yq -r '.name' sdkcraft.yaml)
           SDK_VERSION=$(yq -r '.version' sdkcraft.yaml)
+          TAG="v${SDK_VERSION}"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.sdk --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=true
+          else
+            gh release create "$TAG" dist/*.sdk \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "${SDK_NAME} ${SDK_VERSION}" \
+              --notes "Pre-release build of \`${SDK_NAME}\` (${SDK_VERSION}) uploaded to \`${CHANNEL}\`."
+          fi
+
+          RELEASE_URL=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')
 
           REV_OUTPUT=$(sdkcraft revisions "$SDK_NAME" || true)
           REVISIONS=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" 'index($1, ch) > 0 && $2 ~ /^[0-9]+$/ {print $2}' | paste -sd, -)
@@ -86,7 +159,7 @@ jobs:
           fi
 
           BODY=$(cat <<EOF
-          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\`. The following revisions are available:
+          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\` and attached to the [\`${TAG}\` GitHub prerelease](${RELEASE_URL}). The following revisions are available:
 
           ${REV_TABLE}
 

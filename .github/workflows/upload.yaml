@@ -24,3 +24,61 @@ jobs:
       risk: candidate
     secrets:
       SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
+
+  call-for-testing:
+    needs: build-and-upload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Create call for testing issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: latest/candidate
+        run: |
+          SDK_NAME=$(yq -r '.name' sdkcraft.yaml)
+          SDK_VERSION=$(yq -r '.version' sdkcraft.yaml)
+
+          gh label create testing \
+            --repo "$GITHUB_REPOSITORY" \
+            --description "Call for testing" \
+            --color "fbca04" \
+            --force || true
+
+          BODY=$(cat <<EOF
+          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\`.
+
+          ## How to test it manually
+
+          1. Create or update a \`workshop.yaml\` using \`${CHANNEL}\`:
+
+          \`\`\`yaml
+          name: test-${SDK_NAME}
+          base: ubuntu@24.04
+          sdks:
+            - name: ${SDK_NAME}
+              channel: ${CHANNEL}
+          \`\`\`
+
+          2. Launch the workshop and verify the SDK:
+
+          \`\`\`bash
+          workshop launch --verbose --wait-on-error
+          workshop info
+          workshop exec -- prek --version
+          \`\`\`
+
+          3. Comment below with your results and include the output of \`workshop info\` and \`uname -m\`.
+          EOF
+          )
+
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Call for testing \`${SDK_NAME}\` (${SDK_VERSION}) on \`${CHANNEL}\`" \
+            --label testing \
+            --body "$BODY"

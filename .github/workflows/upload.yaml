@@ -56,29 +56,39 @@ jobs:
           timeout_minutes: 120
           command: sdkcraft --verbose pack --platform "$MATRIX_PLATFORM"
 
-      - name: Upload SDK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: sdk-${{ strategy.job-index }}
-          path: "*.sdk"
-          if-no-files-found: error
-
       - name: Upload SDK for ${{ matrix.platform }}
         uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
         env:
           SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          JOB_INDEX: ${{ strategy.job-index }}
         with:
           max_attempts: 3
           retry_wait_seconds: 3600
           timeout_minutes: 10
           command: |
+            set -o pipefail
+            : > "revision-${JOB_INDEX}.txt"
             for sdk in *.sdk; do
-              sdkcraft --verbose upload "$sdk" --release latest/candidate
+              UPLOAD_LOG=$(mktemp)
+              sdkcraft --verbose upload "$sdk" --release latest/candidate 2>&1 | tee "$UPLOAD_LOG"
+              REV=$(sed -n 's/.*Successfully uploaded and released revision \([0-9][0-9]*\).*/\1/p' "$UPLOAD_LOG" | tail -n 1)
+              rm -f "$UPLOAD_LOG"
+              echo "${MATRIX_PLATFORM} ${REV}" >> "revision-${JOB_INDEX}.txt"
             done
+
+      - name: Upload SDK and revision artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ strategy.job-index }}
+          path: |
+            *.sdk
+            revision-*.txt
+          if-no-files-found: error
 
   call-for-testing:
     needs: build-and-upload
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     permissions:
       contents: write
       issues: write
@@ -87,119 +97,166 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download SDK artifacts
+      - name: Download SDK and revision artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: sdk-*
           merge-multiple: true
           path: dist
 
-      - name: Install sdkcraft
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
-        with:
-          max_attempts: 3
-          retry_wait_seconds: 60
-          timeout_minutes: 10
-          command: sudo snap install sdkcraft --edge --classic
-
       - name: Create GitHub prerelease and call for testing issue
+        uses: actions/github-script@v8
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
           CHANNEL: latest/candidate
           PROMOTION_CHANNEL: latest/stable
-        run: |
-          SDK_NAME=$(yq -r '.name' sdkcraft.yaml)
-          SDK_VERSION=$(yq -r '.version' sdkcraft.yaml)
-          TAG="v${SDK_VERSION}"
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
 
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.sdk --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=true
-          else
-            gh release create "$TAG" dist/*.sdk \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --prerelease \
-              --title "${SDK_NAME} ${SDK_VERSION}" \
-              --notes "Pre-release build of \`${SDK_NAME}\` (${SDK_VERSION}) uploaded to \`${CHANNEL}\`."
-          fi
-
-          RELEASE_URL=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')
-
-          REV_OUTPUT=$(sdkcraft revisions "$SDK_NAME" || true)
-          REVISIONS=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" 'index($1, ch) > 0 && $2 ~ /^[0-9]+$/ {print $2}' | paste -sd, -)
-          REV_TABLE=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" '
-            BEGIN {
-              print "| Channel | Revision | Architecture | Uploaded |"
-              print "| --- | --- | --- | --- |"
+            const sdkcraftYaml = fs.readFileSync('sdkcraft.yaml', 'utf8');
+            const sdkName = (sdkcraftYaml.match(/^name:\s*["']?([^"'\r\n]+)["']?/m) || [])[1]?.trim();
+            const sdkVersion = (sdkcraftYaml.match(/^version:\s*["']?([^"'\r\n]+)["']?/m) || [])[1]?.trim();
+            if (!sdkName || !sdkVersion) {
+              core.setFailed('Could not parse name/version from sdkcraft.yaml');
+              return;
             }
-            index($1, ch) > 0 && $2 ~ /^[0-9]+$/ {
-              printf "| `%s` | `%s` | `%s` | `%s` |\n", $1, $2, $3, $4
+
+            const channel = process.env.CHANNEL;
+            const promotionChannel = process.env.PROMOTION_CHANNEL;
+            const tag = `v${sdkVersion}`;
+
+            // Collect revision records written by build-and-upload
+            const distFiles = fs.readdirSync('dist').sort();
+            const rows = [];
+            const revisions = [];
+            for (const file of distFiles) {
+              if (file.startsWith('revision-') && file.endsWith('.txt')) {
+                const lines = fs.readFileSync(path.join('dist', file), 'utf8').trim().split(/\r?\n/);
+                for (const line of lines) {
+                  if (!line.trim()) continue;
+                  const [platform, rev] = line.trim().split(/\s+/);
+                  if (platform && rev) {
+                    rows.push(`| \`${channel}\` | \`${rev}\` | \`${platform}\` |`);
+                    revisions.push(rev);
+                  }
+                }
+              }
             }
-          ')
 
-          gh label create testing \
-            --repo "$GITHUB_REPOSITORY" \
-            --description "Call for testing" \
-            --color "fbca04" \
-            --force || true
+            // Create or update GitHub prerelease with .sdk assets
+            let release;
+            try {
+              const res = await github.rest.repos.getReleaseByTag({
+                ...context.repo,
+                tag,
+              });
+              release = res.data;
+              const updated = await github.rest.repos.updateRelease({
+                ...context.repo,
+                release_id: release.id,
+                prerelease: true,
+              });
+              release = updated.data;
+            } catch (err) {
+              if (err.status !== 404) throw err;
+              const created = await github.rest.repos.createRelease({
+                ...context.repo,
+                tag_name: tag,
+                target_commitish: context.sha,
+                name: `${sdkName} ${sdkVersion}`,
+                body: `Pre-release build of \`${sdkName}\` (${sdkVersion}) uploaded to \`${channel}\`.`,
+                prerelease: true,
+              });
+              release = created.data;
+            }
 
-          PROMOTE_SECTION=""
-          if [ -n "$REVISIONS" ]; then
-            PROMOTE_SECTION=$(cat <<EOF
+            const existingAssets = await github.rest.repos.listReleaseAssets({
+              ...context.repo,
+              release_id: release.id,
+              per_page: 100,
+            });
+            for (const file of distFiles) {
+              if (!file.endsWith('.sdk')) continue;
+              const existing = existingAssets.data.find((a) => a.name === file);
+              if (existing) {
+                await github.rest.repos.deleteReleaseAsset({
+                  ...context.repo,
+                  asset_id: existing.id,
+                });
+              }
+              await github.rest.repos.uploadReleaseAsset({
+                ...context.repo,
+                release_id: release.id,
+                name: file,
+                data: fs.readFileSync(path.join('dist', file)),
+              });
+            }
 
-          You can promote all revisions currently on \`${CHANNEL}\` with:
+            // Ensure 'testing' label exists
+            try {
+              await github.rest.issues.createLabel({
+                ...context.repo,
+                name: 'testing',
+                color: 'fbca04',
+                description: 'Call for testing',
+              });
+            } catch (err) {
+              if (err.status !== 422) throw err;
+            }
 
-          \`\`\`
-          /promote ${REVISIONS} ${PROMOTION_CHANNEL} done
-          \`\`\`
-          EOF
-          )
-          fi
+            const revTable = [
+              '| Channel | Revision | Platform |',
+              '| --- | --- | --- |',
+              ...rows,
+            ].join('\n');
 
-          BODY=$(cat <<EOF
-          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\` and attached to the [\`${TAG}\` GitHub prerelease](${RELEASE_URL}). The following revisions are available:
+            const promoteSection = revisions.length > 0
+              ? `\nYou can promote all revisions currently on \`${channel}\` with:\n\n\`\`\`\n/promote ${revisions.join(',')} ${promotionChannel} done\n\`\`\`\n`
+              : '';
 
-          ${REV_TABLE}
+            const body = [
+              `A new version (${sdkVersion}) of \`${sdkName}\` was just uploaded to \`${channel}\` and attached to the [\`${tag}\` GitHub prerelease](${release.html_url}). The following revisions are available:`,
+              '',
+              revTable,
+              '',
+              '## How to test it manually',
+              '',
+              `1. Create or update a \`workshop.yaml\` using \`${channel}\`:`,
+              '',
+              '```yaml',
+              `name: test-${sdkName}`,
+              'base: ubuntu@24.04',
+              'sdks:',
+              `  - name: ${sdkName}`,
+              `    channel: ${channel}`,
+              '```',
+              '',
+              '2. Launch the workshop and verify the SDK:',
+              '',
+              '```bash',
+              'workshop launch --verbose --wait-on-error',
+              'workshop info',
+              'workshop exec -- prek --version',
+              '```',
+              '',
+              '3. Comment below with your results and include the output of `workshop info` and `uname -m`.',
+              '',
+              '## How to release it',
+              '',
+              `Maintainers can promote this to stable by commenting \`/promote <rev>[,<rev>] ${promotionChannel} [done]\`.`,
+              '',
+              '> For example',
+              '>',
+              `> - To promote a single revision, run \`/promote <rev> ${promotionChannel}\``,
+              `> - To promote multiple revisions, run \`/promote <rev>,<rev> ${promotionChannel}\``,
+              `> - To promote a revision and close the issue, run \`/promote <rev>,<rev> ${promotionChannel} done\``,
+              promoteSection,
+            ].join('\n');
 
-          ## How to test it manually
-
-          1. Create or update a \`workshop.yaml\` using \`${CHANNEL}\`:
-
-          \`\`\`yaml
-          name: test-${SDK_NAME}
-          base: ubuntu@24.04
-          sdks:
-            - name: ${SDK_NAME}
-              channel: ${CHANNEL}
-          \`\`\`
-
-          2. Launch the workshop and verify the SDK:
-
-          \`\`\`bash
-          workshop launch --verbose --wait-on-error
-          workshop info
-          workshop exec -- prek --version
-          \`\`\`
-
-          3. Comment below with your results and include the output of \`workshop info\` and \`uname -m\`.
-
-          ## How to release it
-
-          Maintainers can promote this to stable by commenting \`/promote <rev>[,<rev>] ${PROMOTION_CHANNEL} [done]\`.
-
-          > For example
-          >
-          > - To promote a single revision, run \`/promote <rev> ${PROMOTION_CHANNEL}\`
-          > - To promote multiple revisions, run \`/promote <rev>,<rev> ${PROMOTION_CHANNEL}\`
-          > - To promote a revision and close the issue, run \`/promote <rev>,<rev> ${PROMOTION_CHANNEL} done\`
-          ${PROMOTE_SECTION}
-          EOF
-          )
-
-          gh issue create \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Call for testing \`${SDK_NAME}\` (${SDK_VERSION}) on \`${CHANNEL}\`" \
-            --label testing \
-            --body "$BODY"
+            await github.rest.issues.create({
+              ...context.repo,
+              title: `Call for testing \`${sdkName}\` (${sdkVersion}) on \`${channel}\``,
+              labels: ['testing'],
+              body,
+            });

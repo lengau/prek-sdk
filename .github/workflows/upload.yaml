@@ -55,7 +55,16 @@ jobs:
           SDK_VERSION=$(yq -r '.version' sdkcraft.yaml)
 
           REV_OUTPUT=$(sdkcraft revisions "$SDK_NAME" || true)
-          REVISIONS=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" 'index($0, ch) && /^[[:space:]]*[0-9]+/ {print $1}' | paste -sd, -)
+          REVISIONS=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" 'index($1, ch) > 0 && $2 ~ /^[0-9]+$/ {print $2}' | paste -sd, -)
+          REV_TABLE=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" '
+            BEGIN {
+              print "| Channel | Revision | Architecture | Uploaded |"
+              print "| --- | --- | --- | --- |"
+            }
+            index($1, ch) > 0 && $2 ~ /^[0-9]+$/ {
+              printf "| `%s` | `%s` | `%s` | `%s` |\n", $1, $2, $3, $4
+            }
+          ')
 
           gh label create testing \
             --repo "$GITHUB_REPOSITORY" \
@@ -77,16 +86,9 @@ jobs:
           fi
 
           BODY=$(cat <<EOF
-          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\`.
+          A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\`. The following revisions are available:
 
-          <details>
-          <summary>Current store revisions</summary>
-
-          \`\`\`
-          ${REV_OUTPUT}
-          \`\`\`
-
-          </details>
+          ${REV_TABLE}
 
           ## How to test it manually
 

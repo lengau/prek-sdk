@@ -36,13 +36,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install sdkcraft
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 60
+          timeout_minutes: 10
+          command: sudo snap install sdkcraft --edge --classic
+
       - name: Create call for testing issue
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
           CHANNEL: latest/candidate
+          PROMOTION_CHANNEL: latest/stable
         run: |
           SDK_NAME=$(yq -r '.name' sdkcraft.yaml)
           SDK_VERSION=$(yq -r '.version' sdkcraft.yaml)
+
+          REV_OUTPUT=$(sdkcraft revisions "$SDK_NAME" || true)
+          REVISIONS=$(printf '%s\n' "$REV_OUTPUT" | awk -v ch="$CHANNEL" 'index($0, ch) && /^[[:space:]]*[0-9]+/ {print $1}' | paste -sd, -)
 
           gh label create testing \
             --repo "$GITHUB_REPOSITORY" \
@@ -50,8 +63,30 @@ jobs:
             --color "fbca04" \
             --force || true
 
+          PROMOTE_SECTION=""
+          if [ -n "$REVISIONS" ]; then
+            PROMOTE_SECTION=$(cat <<EOF
+
+          You can promote all revisions currently on \`${CHANNEL}\` with:
+
+          \`\`\`
+          /promote ${REVISIONS} ${PROMOTION_CHANNEL} done
+          \`\`\`
+          EOF
+          )
+          fi
+
           BODY=$(cat <<EOF
           A new version (${SDK_VERSION}) of \`${SDK_NAME}\` was just uploaded to \`${CHANNEL}\`.
+
+          <details>
+          <summary>Current store revisions</summary>
+
+          \`\`\`
+          ${REV_OUTPUT}
+          \`\`\`
+
+          </details>
 
           ## How to test it manually
 
@@ -74,6 +109,17 @@ jobs:
           \`\`\`
 
           3. Comment below with your results and include the output of \`workshop info\` and \`uname -m\`.
+
+          ## How to release it
+
+          Maintainers can promote this to stable by commenting \`/promote <rev>[,<rev>] ${PROMOTION_CHANNEL} [done]\`.
+
+          > For example
+          >
+          > - To promote a single revision, run \`/promote <rev> ${PROMOTION_CHANNEL}\`
+          > - To promote multiple revisions, run \`/promote <rev>,<rev> ${PROMOTION_CHANNEL}\`
+          > - To promote a revision and close the issue, run \`/promote <rev>,<rev> ${PROMOTION_CHANNEL} done\`
+          ${PROMOTE_SECTION}
           EOF
           )
 

@@ -1,0 +1,157 @@
+name: Promote SDK
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  promote:
+    if: github.event.issue.pull_request == null && startsWith(github.event.comment.body, '/promote')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Parse slash command
+        id: command
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const comment = context.payload.comment;
+            const command = (comment?.body || '').match(/^\/([\w]+)\b *(.*)?$/m);
+            if (!command || command[1] !== 'promote') {
+              core.setFailed('Comment did not contain a valid /promote command');
+              return;
+            }
+            const access = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: context.actor,
+            });
+            if (!['write', 'admin'].includes(access.data.permission)) {
+              core.setFailed('User does not have write access to this repository');
+              return;
+            }
+            await github.rest.reactions.createForIssueComment({
+              ...context.repo,
+              comment_id: comment.id,
+              content: 'eyes',
+            });
+            core.setOutput('command-name', 'promote');
+            core.setOutput('command-arguments', command[2] || '');
+
+      - name: Get valid revisions for promotion
+        id: valid-revisions
+        uses: actions/github-script@v8
+        with:
+          result-encoding: string
+          script: |
+            const issue = await github.rest.issues.get({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+            const match = (issue.data.body || '').match(/\/promote ([0-9,]+)/);
+            if (!match) {
+              core.setFailed('Could not find a /promote revision list in the issue body');
+              return '';
+            }
+            return match[1].split(',').join(' ');
+
+      - name: Install sdkcraft
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 60
+          timeout_minutes: 10
+          command: sudo snap install sdkcraft --edge --classic
+
+      - name: Promote SDK
+        id: promote
+        env:
+          CHANNEL: latest/stable
+          SDKCRAFT_STORE_CREDENTIALS: ${{ secrets.SDKCRAFT_STORE_CREDENTIALS }}
+          VALID_REVISIONS: ${{ steps.valid-revisions.outputs.result }}
+          COMMAND_NAME: ${{ steps.command.outputs.command-name }}
+          COMMAND_ARGUMENTS: ${{ steps.command.outputs.command-arguments }}
+        run: |
+          echo "The command was '$COMMAND_NAME' with arguments '$COMMAND_ARGUMENTS'"
+          SDK_NAME=$(yq -r '.name' sdkcraft.yaml)
+
+          read -r -a arguments <<< "$COMMAND_ARGUMENTS"
+          revision=${arguments[0]:-}
+          requested_channel=${arguments[1]:-}
+          done=${arguments[2]:-}
+
+          re='^[0-9]+([,][0-9]+)*$'
+          if [[ ! "$revision" =~ $re ]]; then
+            echo "revision must be a number or a comma separated list of numbers, not '$revision'!"
+            exit 1
+          fi
+
+          if [[ "$requested_channel" != "$CHANNEL" ]]; then
+            echo "I can only promote to ${CHANNEL}, not '$requested_channel'!"
+            exit 1
+          fi
+
+          if [[ -n "$done" && "$done" != "done" ]]; then
+            echo "The third argument should be 'done' or empty"
+            exit 1
+          fi
+
+          revs=$(echo "$revision" | tr "," "\n")
+          released_revs=()
+          rejected_revs=()
+
+          for r in $revs; do
+            if [[ " $VALID_REVISIONS " =~ [[:space:]]"$r"[[:space:]] ]]; then
+              sdkcraft release "$SDK_NAME" "$r" "$requested_channel"
+              released_revs+=("$r")
+            else
+              rejected_revs+=("$r")
+              echo "Not promoting revision '$r' because the revision is not related to this test."
+            fi
+          done
+
+          printf -v joined '%s,' "${released_revs[@]}"
+          printf -v joined_rejected '%s,' "${rejected_revs[@]}"
+
+          echo "revisions=${joined%,}" >> "$GITHUB_OUTPUT"
+          echo "rejected=${joined_rejected%,}" >> "$GITHUB_OUTPUT"
+          echo "channel=$requested_channel" >> "$GITHUB_OUTPUT"
+          echo "done=$done" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on call for testing issue
+        uses: actions/github-script@v8
+        with:
+          script: |
+            let message = '';
+            if ('${{ steps.promote.outputs.revisions }}'.length > 0) {
+              message += 'The following revisions were released to the `${{ steps.promote.outputs.channel }}` channel: `${{ steps.promote.outputs.revisions }}`. ';
+            }
+            if ('${{ steps.promote.outputs.rejected }}'.length > 0) {
+              message += 'The following revisions were not released, because they are unrelated to this call for testing: `${{ steps.promote.outputs.rejected }}`. ';
+            }
+            if (message.length > 0) {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: message,
+              });
+            }
+
+      - name: Close call for testing issue
+        if: steps.promote.outputs.done == 'done' && steps.promote.outputs.revisions != ''
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await github.rest.issues.update({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'closed',
+            });

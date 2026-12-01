@@ -9,7 +9,7 @@ jobs:
     if: github.event.issue.pull_request == null && startsWith(github.event.comment.body, '/promote')
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       issues: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -123,6 +123,23 @@ jobs:
           echo "rejected=${joined_rejected%,}" >> "$GITHUB_OUTPUT"
           echo "channel=$requested_channel" >> "$GITHUB_OUTPUT"
           echo "done=$done" >> "$GITHUB_OUTPUT"
+
+      - name: Mark GitHub release as latest
+        if: steps.promote.outputs.revisions != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: |
+          RELEASE_VERSION=$(printf '%s' "$ISSUE_TITLE" | sed -n 's/.*(\([0-9][^)]*\)).*/\1/p')
+          if [ -z "$RELEASE_VERSION" ]; then
+            RELEASE_VERSION=$(yq -r '.version' sdkcraft.yaml)
+          fi
+          TAG="v${RELEASE_VERSION}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            echo "No GitHub release found for tag ${TAG}; skipping release promotion."
+          fi
 
       - name: Comment on call for testing issue
         uses: actions/github-script@v8

@@ -51,7 +51,8 @@ workshop shell
 prek run --all-files
 ```
 
-Hook caches live inside the workshop container. Output (modified files,
+Hook caches live in `/home/workshop/.cache/prek` and persist across
+`workshop refresh` via the `cache` mount plug. Output (modified files,
 reports) is written into the project directory, which is shared with the
 host.
 
@@ -59,7 +60,9 @@ host.
 
 ## Plugs (resources this SDK consumes)
 
-This SDK doesn't define any plugs.
+- `cache` (`mount` interface): Mounts a persistent cache directory at
+  `/home/workshop/.cache/prek` so downloaded hook environments survive
+  `workshop refresh`.
 
 ## Slots (resources this SDK provides)
 

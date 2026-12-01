@@ -1,0 +1,24 @@
+summary: Verify prek cache mount persists across workshop refresh
+
+prepare: |
+  envsubst '${BASE}' <workshop.yaml.in >workshop.yaml
+  workshop launch
+
+restore: |
+  workshop remove || true
+  rm -f workshop.yaml
+
+execute: |
+  workshop exec -- mountpoint -q /home/workshop/.cache/prek
+  workshop exec -- \
+    sh -c 'echo "persist-check" > /home/workshop/.cache/prek/.sentinel'
+
+  workshop refresh
+
+  workshop exec -- mountpoint -q /home/workshop/.cache/prek
+  workshop exec -- \
+    grep -qx "persist-check" /home/workshop/.cache/prek/.sentinel
+  workshop exec -- rm -f /home/workshop/.cache/prek/.sentinel
+
+debug: |
+  workshop tasks

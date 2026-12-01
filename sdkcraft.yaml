@@ -35,6 +35,11 @@ platforms:
     build-on: [ubuntu@26.04:amd64, ubuntu@26.04:arm64, ubuntu@26.04:riscv64]
     build-for: [ubuntu@26.04:riscv64]
 
+plugs:
+  cache:
+    interface: mount
+    workshop-target: /home/workshop/.cache/prek
+
 parts:
   prek:
     plugin: rust

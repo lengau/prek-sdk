@@ -1,0 +1,4 @@
+name: test-prek-cache
+base: ${BASE}
+sdks:
+  - name: try-prek

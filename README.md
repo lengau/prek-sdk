@@ -17,7 +17,7 @@ name: dev
 base: ubuntu@24.04
 sdks:
   - name: prek
-    channel: latest/candidate
+    channel: latest/stable
 ```
 
 This demonstrates a basic setup where `prek` is available for running

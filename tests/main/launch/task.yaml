@@ -2,13 +2,29 @@ summary: Launch workshop with prek SDK
 
 prepare: |
   envsubst '${BASE}' <workshop.yaml.in >workshop.yaml
-  workshop launch
+  workshop launch --verbose --wait-on-error
 
 restore: |
   workshop remove || true
+  rm -rf .git .pre-commit-config.yaml workshop.yaml
 
 execute: |
+  workshop info | grep -E 'status:\s+ready'
   workshop exec -- prek --version
+
+  git init
+  cat <<'EOF' >.pre-commit-config.yaml
+  repos:
+    - repo: local
+      hooks:
+        - id: check-true
+          name: check-true
+          entry: true
+          language: system
+          always_run: true
+  EOF
+  git add .pre-commit-config.yaml
+  workshop exec -- prek run --all-files
 
 debug: |
   workshop tasks

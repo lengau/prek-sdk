@@ -1,0 +1,8 @@
+#!/bin/bash
+
+if ! sudo -u workshop --login bash -c 'command -v prek >/dev/null && prek --version >/dev/null'; then
+  workshopctl set-health error "prek not available on PATH"
+  exit 0
+fi
+
+workshopctl set-health okay
